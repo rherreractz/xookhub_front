@@ -1,3 +1,4 @@
+import Link from "next/link";
 import { redirect } from "next/navigation";
 import { Search } from "lucide-react";
 
@@ -10,13 +11,7 @@ export default async function DashboardLayout({
 }: {
   children: React.ReactNode;
 }) {
-  // Defense in depth: proxy.ts already redirects unauthenticated visitors
-  // before they reach here, but it's a lightweight network-boundary check,
-  // not a full security guarantee on its own (Next.js 16's own guidance:
-  // treat it as UX, not the authoritative gate). Re-verifying the session
-  // here, server-side, means this route group stays protected even if the
-  // proxy layer is ever bypassed, misconfigured, or skipped for a given
-  // request path.
+
   const supabase = await createClient();
   const {
     data: { user },
@@ -30,9 +25,12 @@ export default async function DashboardLayout({
     <div className="flex min-h-full flex-col">
       <header className="sticky top-0 z-10 border-b border-border bg-background/80 backdrop-blur">
         <div className="mx-auto flex w-full max-w-6xl items-center gap-6 px-6 py-3 sm:px-10">
-          <span className="text-lg font-semibold tracking-tight">
-            Xook<span className="text-primary">Hub</span>
-          </span>
+          <Link
+            href="/"
+            className="text-lg font-semibold tracking-tight uppercase text-white"
+          >
+            XookHub
+          </Link>
 
           {/* Gemini-style pill search — rounded-full plus a muted fill reads
               as "search the workspace" rather than a form field. */}

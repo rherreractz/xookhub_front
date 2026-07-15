@@ -7,20 +7,13 @@ import { zodResolver } from "@hookform/resolvers/zod";
 import { useForm } from "react-hook-form";
 import { z } from "zod";
 
+import { AuthShell } from "@/components/auth/AuthShell";
 import { Button } from "@/components/ui/button";
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
 import {
   Form,
   FormControl,
   FormField,
   FormItem,
-  FormLabel,
   FormMessage,
 } from "@/components/ui/form";
 import { Input } from "@/components/ui/input";
@@ -73,91 +66,80 @@ export default function LoginPage() {
   }
 
   return (
-    <Card className="rounded-[2rem]">
-      <CardHeader>
-        <CardTitle className="text-xl">Inicia sesión</CardTitle>
-        <CardDescription>
-          Entra a tus salas de estudio con tu correo y contraseña.
-        </CardDescription>
-      </CardHeader>
-      <CardContent>
-        <Form {...form}>
-          <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-5">
-            <FormField
-              control={form.control}
-              name="email"
-              render={({ field }) => (
-                <FormItem>
-                  <FormLabel>Correo electrónico</FormLabel>
-                  <FormControl>
-                    <Input
-                      type="email"
-                      placeholder="tu@correo.com"
-                      autoComplete="email"
-                      className="rounded-full"
-                      {...field}
-                    />
-                  </FormControl>
-                  <FormMessage />
-                </FormItem>
-              )}
-            />
+    <AuthShell title="Accede a tu cuenta" subtitle="Usa tu cuenta de XookHub">
+      <Form {...form}>
+        <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-5">
+          <FormField
+            control={form.control}
+            name="email"
+            render={({ field }) => (
+              <FormItem>
+                <FormControl>
+                  <Input
+                    type="email"
+                    placeholder="Correo electrónico"
+                    autoComplete="email"
+                    className="rounded-xl border-neutral-700 bg-transparent px-4 py-6 text-white placeholder:text-neutral-500"
+                    {...field}
+                  />
+                </FormControl>
+                <FormMessage />
+              </FormItem>
+            )}
+          />
 
-            <FormField
-              control={form.control}
-              name="password"
-              render={({ field }) => (
-                <FormItem>
-                  <div className="flex items-center justify-between">
-                    <FormLabel>Contraseña</FormLabel>
-                    <Link
-                      href="/forgot-password"
-                      className="text-xs text-muted-foreground hover:text-foreground"
-                    >
-                      ¿Olvidaste tu contraseña?
-                    </Link>
-                  </div>
-                  <FormControl>
-                    <Input
-                      type="password"
-                      placeholder="••••••••"
-                      autoComplete="current-password"
-                      className="rounded-full"
-                      {...field}
-                    />
-                  </FormControl>
-                  <FormMessage />
-                </FormItem>
-              )}
-            />
+          <FormField
+            control={form.control}
+            name="password"
+            render={({ field }) => (
+              <FormItem>
+                <FormControl>
+                  <Input
+                    type="password"
+                    placeholder="Contraseña"
+                    autoComplete="current-password"
+                    className="rounded-xl border-neutral-700 bg-transparent px-4 py-6 text-white placeholder:text-neutral-500"
+                    {...field}
+                  />
+                </FormControl>
+                <FormMessage />
+              </FormItem>
+            )}
+          />
 
-            {serverError ? (
-              <p role="alert" className="text-sm text-destructive">
-                {serverError}
-              </p>
-            ) : null}
+          <Link
+            href="/forgot-password"
+            className="inline-block text-sm text-blue-400 hover:text-blue-300"
+          >
+            ¿Olvidaste tu contraseña?
+          </Link>
 
+          {serverError ? (
+            <p role="alert" className="text-sm text-destructive">
+              {serverError}
+            </p>
+          ) : null}
+
+          {/* Fila inferior estilo Google: acción secundaria a la izquierda,
+              CTA principal a la derecha. */}
+          <div className="flex items-center justify-between pt-4">
+            <Link
+              href="/register"
+              className="text-sm font-medium text-blue-400 hover:text-blue-300"
+            >
+              Crear cuenta
+            </Link>
             <Button
               type="submit"
               size="lg"
-              className="w-full rounded-full"
               disabled={isSubmitting}
+              className="rounded-full bg-[#AEC6CF] px-8 text-neutral-900 hover:bg-[#9ab8c2]"
             >
-              {isSubmitting ? "Entrando..." : "Entrar"}
+              {isSubmitting ? "Entrando..." : "Siguiente"}
             </Button>
-          </form>
-        </Form>
-
-        <p className="mt-6 text-center text-sm text-muted-foreground">
-          ¿No tienes cuenta?{" "}
-          <Link
-            href="/register"
-            className="font-medium text-primary hover:underline"
-          >
-            Regístrate
-          </Link>
-        </p>
-      </CardContent>
-    </Card>
+          </div>
+        </form>
+      </Form>
+    </AuthShell>
   );
 }

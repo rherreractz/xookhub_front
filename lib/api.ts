@@ -1,4 +1,3 @@
-// Ruta: lib/api.ts
 import { createClient } from "@/utils/supabase/client";
 
 export interface ApiEnvelope<T> {
@@ -13,17 +12,8 @@ export class ApiError extends Error {
   }
 }
 
-// El servicio `api` de docker-compose solo usa `expose: ["8000"]` (nunca
-// `ports:`), así que ese puerto no está publicado al host. Desde el
-// navegador hay que pasar por Nginx (puerto 80), que reenvía todo bajo
-// /api/ tal cual al backend real.
 const API_URL = "";
 
-/**
- * fetch autenticado para Client Components: adjunta el JWT de sesión y
- * desenvuelve el envelope { data, meta, error } que usan todos los
- * endpoints de XookHub.
- */
 export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const supabase = createClient();
   const {
@@ -46,7 +36,6 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> 
   try {
     body = (await res.json()) as ApiEnvelope<T>;
   } catch {
-    // Non-JSON body (proxy error page, empty 5xx…) — fall through.
   }
 
   if (!res.ok || body?.error) {
@@ -59,4 +48,80 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> 
     throw new ApiError("Respuesta ilegible del servidor.");
   }
   return body.data;
+}
+
+export async function streamConversationMessage(
+  conversationId: string,
+  content: string,
+  handlers: {
+    onToken: (delta: string) => void;
+    onDone: () => void;
+    onError: (message: string) => void;
+  }
+): Promise<void> {
+  const supabase = createClient();
+  const {
+    data: { session },
+  } = await supabase.auth.getSession();
+
+  if (!session) {
+    handlers.onError("Tu sesión expiró. Vuelve a iniciar sesión.");
+    return;
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(
+      `${API_URL}/api/v1/conversations/${conversationId}/messages`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${session.access_token}`,
+        },
+        body: JSON.stringify({ content }),
+      }
+    );
+  } catch {
+    handlers.onError("No se pudo conectar con el servidor.");
+    return;
+  }
+
+  if (!res.ok || !res.body) {
+    handlers.onError(`El servidor respondió ${res.status}.`);
+    return;
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    let boundary = buffer.indexOf("\n\n");
+    while (boundary !== -1) {
+      const frame = buffer.slice(0, boundary);
+      buffer = buffer.slice(boundary + 2);
+
+      const eventLine = frame.split("\n").find((l) => l.startsWith("event:"));
+      const dataLine = frame.split("\n").find((l) => l.startsWith("data:"));
+      const event = eventLine?.replace("event:", "").trim();
+      const rawData = dataLine?.replace("data:", "").trim();
+
+      if (event && rawData) {
+        try {
+          const parsed = JSON.parse(rawData);
+          if (event === "token") handlers.onToken(parsed.delta as string);
+          else if (event === "done") handlers.onDone();
+          else if (event === "error") handlers.onError(parsed.message as string);
+        } catch {
+        }
+      }
+
+      boundary = buffer.indexOf("\n\n");
+    }
+  }
 }

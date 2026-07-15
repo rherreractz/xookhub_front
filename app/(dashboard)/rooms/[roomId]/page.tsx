@@ -12,6 +12,10 @@ import {
   GraduationCap,
   Info,
   Loader2,
+  Pencil,
+  PanelLeft,
+  PanelLeftClose,
+  Plus,
   Send,
   Share2,
   Trash2,
@@ -55,19 +59,12 @@ import {
   SidebarTrigger,
   useSidebar,
 } from "@/components/ui/sidebar";
-import { apiFetch } from "@/lib/api";
+import { apiFetch, streamConversationMessage } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { createClient } from "@/utils/supabase/client";
 import { TooltipProvider } from "@/components/ui/tooltip"
 
-// --------------------------------------------------------------------------- //
-// Modelos de datos — espejo campo-a-campo de los schemas Pydantic del backend
-// (DocumentRead, FlashcardDueRead, RoomChatResponse). Si el backend cambia,
-// este bloque es el único que debería necesitar tocarse.
-// --------------------------------------------------------------------------- //
 
-/** Estados reales del pipeline de ingesta (src/documents/models.py). La spec
- *  de UI hablaba de "ready"/"processing", pero el backend expone estos cinco. */
 type DocumentStatus =
   | "PENDING"
   | "PROCESSING"
@@ -81,18 +78,6 @@ interface RoomDocument {
   title: string;
   status: DocumentStatus;
   created_at: string;
-}
-
-interface ChatMessage {
-  id: string;
-  role: "user" | "assistant";
-  content: string;
-  /** El endpoint stateless actual (POST /rooms/{id}/chat) aún no devuelve
-   *  citas; el campo queda en el modelo para cuando el backend las emita —
-   *  la UI ya lo renderiza si llega. */
-  source_reference?: string;
-  /** Solo mensajes optimistas que fallaron al enviarse. */
-  failed?: boolean;
 }
 
 interface DueFlashcard {
@@ -112,10 +97,6 @@ interface RoomDeck {
   card_count: number;
 }
 
-// Espejo de RoomRead (src/rooms/schemas.py). `my_role` solo viene poblado
-// por GET /rooms/{room_id} — el backend lo deja en null en otros
-// endpoints (ej. el listado del dashboard) donde no vale la pena el join
-// extra.
 type RoomRole = "OWNER" | "ADMIN" | "MEMBER" | "VIEWER";
 
 interface RoomDetail {
@@ -127,9 +108,7 @@ interface RoomDetail {
   my_role: RoomRole | null;
 }
 
-// --------------------------------------------------------------------------- //
-// Navegación — sustituye a los Tabs de Radix por el estado de la Sidebar
-// --------------------------------------------------------------------------- //
+
 
 type ActiveView =
   | "chat"
@@ -148,9 +127,6 @@ const VIEW_LABELS: Record<ActiveView, string> = {
   details: "Detalles",
 };
 
-// --------------------------------------------------------------------------- //
-// Página
-// --------------------------------------------------------------------------- //
 
 export default function RoomPage() {
   const params = useParams<{ roomId: string }>();
@@ -163,12 +139,6 @@ export default function RoomPage() {
   const [initError, setInitError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
 
-  // Vive aquí (no dentro de un componente que pueda desmontarse al navegar
-  // entre vistas) para que el historial del chat sobreviva al cambiar de
-  // sección en la sidebar — exactamente el mismo motivo por el que antes
-  // vivía en WorkspaceTabs y no en ChatWorkspace.
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
-
   // Estado de navegación de la nueva arquitectura Sidebar. Reemplaza al
   // `value`/`defaultValue` de los Tabs de Radix.
   const [activeView, setActiveView] = useState<ActiveView>("chat");
@@ -176,12 +146,6 @@ export default function RoomPage() {
   const loadRoomData = useCallback(async () => {
     // Promise.allSettled (no .all): que la caída de UN endpoint no tire
     // toda la vista — cada sección degrada por separado.
-    //
-    // Nota sobre "historial de chat" de la spec: el endpoint de chat rápido
-    // (POST /rooms/{id}/chat) es stateless por diseño — no persiste ni
-    // expone historial. El chat arranca vacío por sesión de página; el
-    // historial real llegará cuando se conecte el flujo de conversaciones
-    // SSE (/rooms/{id}/conversations) en su lugar.
     const [roomResult, docsResult, cardsResult] = await Promise.allSettled([
       apiFetch<RoomDetail>(`/api/v1/rooms/${roomId}`),
       apiFetch<RoomDocument[]>(`/api/v1/rooms/${roomId}/documents`),
@@ -275,13 +239,7 @@ return (
               />
             ) : null}
 
-            {activeView === "chat" ? (
-              <ChatWorkspace
-                roomId={roomId}
-                messages={messages}
-                setMessages={setMessages}
-              />
-            ) : null}
+            {activeView === "chat" ? <ChatWorkspace roomId={roomId} /> : null}
 
             {activeView === "flashcards" ? (
               <FlashcardWorkspace
@@ -309,9 +267,6 @@ return (
   );
 }
 
-// --------------------------------------------------------------------------- //
-// RoomSidebar — menú lateral que reemplaza a la TabsList de Radix
-// --------------------------------------------------------------------------- //
 
 const NAV_ITEMS: { view: ActiveView; label: string; icon: typeof Bot }[] = [
   { view: "chat", label: "Chat IA", icon: Bot },
@@ -381,9 +336,6 @@ function RoomSidebar({
   );
 }
 
-// --------------------------------------------------------------------------- //
-// DocumentsView — vista "docs" (antes el panel izquierdo fijo de 25%)
-// --------------------------------------------------------------------------- //
 
 const STATUS_UI: Record<
   DocumentStatus,
@@ -424,17 +376,14 @@ function DocumentsView({
     setIsUploading(true);
     try {
       const formData = new FormData();
-      // Nombre de campo "file" — debe coincidir con `file: UploadFile =
-      // File(...)` del endpoint FastAPI. NO fijar Content-Type a mano: el
-      // navegador lo genera con el boundary correcto de multipart.
+
       formData.append("file", file);
 
       await apiFetch(`/api/v1/rooms/${roomId}/documents`, {
         method: "POST",
         body: formData,
       });
-      // El backend responde 202 (la ingesta corre en Celery): recargar la
-      // lista muestra el documento nuevo con su estado PENDING/PROCESSING.
+
       await onDocumentsChanged();
     } catch (err) {
       setUploadError(
@@ -446,9 +395,7 @@ function DocumentsView({
   }
 
   async function handleDelete(doc: RoomDocument) {
-    // confirm() nativo a propósito: es una acción destructiva que merece
-    // una confirmación, pero no vale la pena sumar un componente Dialog
-    // completo solo para este único caso.
+
     const confirmed = window.confirm(
       `¿Eliminar "${doc.title}"? Esto también borra sus flashcards generadas y no se puede deshacer.`
     );
@@ -480,9 +427,7 @@ function DocumentsView({
       <input
         ref={fileInputRef}
         type="file"
-        // Coincide con lo que el backend realmente acepta (ver
-        // _resolve_upload en documents/service.py): PDF, DOCX y código
-        // fuente — ya no solo PDF.
+
         accept="application/pdf,.docx,.py,.js,.jsx,.ts,.tsx,.java,.c,.h,.cpp,.hpp,.cs,.go,.rs,.rb,.php,.swift,.kt,.sql,.sh,.json,.yaml,.yml,.html,.css,.scss,.xml,.txt,.md"
         className="hidden"
         onChange={handleFileSelected}
@@ -566,11 +511,6 @@ function DocumentsView({
   );
 }
 
-// --------------------------------------------------------------------------- //
-// DetailsView — vista "details" (antes la pestaña Detalles, ahora también
-// hogar de la UI de "Compartir Sala" que vivía en el header de Documentos)
-// --------------------------------------------------------------------------- //
-
 function DetailsView({
   roomId,
   myRole,
@@ -613,11 +553,6 @@ function ShareRoomButton({
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
-  // Ahora que GET /rooms/{room_id} expone my_role, ya no hace falta
-  // dejar el botón visible para todos "por si acaso" — se oculta por
-  // completo salvo que el solicitante sea OWNER (el backend igual lo
-  // exige del lado del servidor; esto es solo para no ofrecer una acción
-  // que sabemos que va a fallar).
   if (myRole !== "OWNER") {
     return null;
   }
@@ -703,133 +638,427 @@ function ShareRoomButton({
   );
 }
 
-// --------------------------------------------------------------------------- //
-// ChatWorkspace — chat RAG con envío optimista
-// --------------------------------------------------------------------------- //
+interface ConversationSummary {
+  id: string;
+  room_id: string;
+  user_id: string;
+  document_id: string | null;
+  title: string | null;
+  created_at: string;
+}
 
-function ChatWorkspace({
-  roomId,
-  messages,
-  setMessages,
-}: {
-  roomId: string;
-  messages: ChatMessage[];
-  setMessages: React.Dispatch<React.SetStateAction<ChatMessage[]>>;
-}) {
+interface ConversationMessage {
+  id: string;
+  role: "user" | "assistant" | "system";
+  content: string;
+  failed?: boolean;
+}
+
+function ChatWorkspace({ roomId }: { roomId: string }) {
+  const [conversations, setConversations] = useState<ConversationSummary[]>([]);
+  const [isLoadingConversations, setIsLoadingConversations] = useState(true);
+  const [activeConversationId, setActiveConversationId] = useState<string | null>(
+    null
+  );
+  const [messages, setMessages] = useState<ConversationMessage[]>([]);
+  const [isLoadingMessages, setIsLoadingMessages] = useState(false);
+
   const [draft, setDraft] = useState("");
   const [isTyping, setIsTyping] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+
   const bottomRef = useRef<HTMLDivElement>(null);
 
-  // Auto-scroll al fondo con cada mensaje nuevo o al aparecer el indicador
-  // de "escribiendo" — el sentinel invisible evita medir alturas a mano.
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
   }, [messages, isTyping]);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      setIsLoadingConversations(true);
+      try {
+        const data = await apiFetch<ConversationSummary[]>(
+          `/api/v1/rooms/${roomId}/conversations`
+        );
+        if (!cancelled) setConversations(data);
+      } catch {
+
+      } finally {
+        if (!cancelled) setIsLoadingConversations(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [roomId]);
+
+  async function selectConversation(conversationId: string) {
+    setActiveConversationId(conversationId);
+    setHistoryOpen(false);
+    setIsLoadingMessages(true);
+    try {
+      const detail = await apiFetch<{
+        id: string;
+        messages: { id: string; role: string; content: string }[];
+      }>(`/api/v1/conversations/${conversationId}`);
+      setMessages(
+        detail.messages.map((m) => ({
+          id: m.id,
+          role: m.role as ConversationMessage["role"],
+          content: m.content,
+        }))
+      );
+    } catch {
+      setMessages([]);
+    } finally {
+      setIsLoadingMessages(false);
+    }
+  }
+
+  function startNewConversation() {
+    setActiveConversationId(null);
+    setMessages([]);
+    setHistoryOpen(false);
+  }
+
+  async function handleRename(conversationId: string, title: string) {
+    const trimmed = title.trim();
+    if (!trimmed) return;
+    try {
+      await apiFetch(`/api/v1/conversations/${conversationId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: trimmed }),
+      });
+      setConversations((prev) =>
+        prev.map((c) => (c.id === conversationId ? { ...c, title: trimmed } : c))
+      );
+    } catch {
+    }
+  }
+
+  async function handleDelete(conversationId: string) {
+    try {
+      await apiFetch(`/api/v1/conversations/${conversationId}`, {
+        method: "DELETE",
+      });
+      setConversations((prev) => prev.filter((c) => c.id !== conversationId));
+      if (activeConversationId === conversationId) {
+        setActiveConversationId(null);
+        setMessages([]);
+      }
+    } catch {
+
+    }
+  }
 
   async function handleSend() {
     const text = draft.trim();
     if (!text || isTyping) return;
 
-    const optimisticId = crypto.randomUUID();
-    // Optimista: el mensaje del usuario aparece de inmediato…
-    setMessages((prev) => [
-      ...prev,
-      { id: optimisticId, role: "user", content: text },
-    ]);
     setDraft("");
     setIsTyping(true);
 
-    try {
-      // Contrato real del backend: { "query": ... } (RoomChatRequest) — la
-      // spec de UI decía { "message": ... }, pero eso daría 422.
-      const data = await apiFetch<{ response: string }>(
-        `/api/v1/rooms/${roomId}/chat`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ query: text }),
-        }
-      );
-      setMessages((prev) => [
-        ...prev,
-        { id: crypto.randomUUID(), role: "assistant", content: data.response },
-      ]);
-    } catch (err) {
-      // …y si el envío falla, se marca en lugar de desaparecer en silencio.
-      setMessages((prev) =>
-        prev.map((m) => (m.id === optimisticId ? { ...m, failed: true } : m))
-      );
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: crypto.randomUUID(),
-          role: "assistant",
-          content:
-            err instanceof Error
-              ? `No pude responder: ${err.message}`
-              : "No pude responder. Intenta de nuevo.",
-        },
-      ]);
-    } finally {
-      setIsTyping(false);
+    let conversationId = activeConversationId;
+    if (!conversationId) {
+      try {
+        const created = await apiFetch<ConversationSummary>(
+          `/api/v1/rooms/${roomId}/conversations`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+
+            body: JSON.stringify({ title: text.slice(0, 60) }),
+          }
+        );
+        conversationId = created.id;
+        setActiveConversationId(created.id);
+        setConversations((prev) => [created, ...prev]);
+      } catch {
+        setIsTyping(false);
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: crypto.randomUUID(),
+            role: "user",
+            content: text,
+            failed: true,
+          },
+        ]);
+        return;
+      }
     }
+
+    const userMessageId = crypto.randomUUID();
+    setMessages((prev) => [
+      ...prev,
+      { id: userMessageId, role: "user", content: text },
+    ]);
+
+    const assistantMessageId = crypto.randomUUID();
+    setMessages((prev) => [
+      ...prev,
+      { id: assistantMessageId, role: "assistant", content: "" },
+    ]);
+
+    await streamConversationMessage(conversationId, text, {
+      onToken: (delta) => {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === assistantMessageId
+              ? { ...m, content: m.content + delta }
+              : m
+          )
+        );
+      },
+      onDone: () => {
+        setIsTyping(false);
+      },
+      onError: (message) => {
+        setIsTyping(false);
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === assistantMessageId
+              ? { ...m, content: `No pude responder: ${message}` }
+              : m
+          )
+        );
+      },
+    });
   }
 
   return (
-    <div className="flex h-full flex-col">
-      <ScrollArea className="flex-1 px-6 py-6">
-        <div className="mx-auto flex max-w-2xl flex-col gap-6">
-          {messages.length === 0 ? (
-            <div className="py-16 text-center">
-              <Bot className="mx-auto size-8 text-muted-foreground" strokeWidth={1.5} />
-              <p className="mt-3 text-sm text-muted-foreground">
-                Pregúntale lo que quieras sobre los documentos de esta sala.
-              </p>
+    <div className="flex h-full">
+      {}
+      {historyOpen ? (
+        <div className="flex w-72 shrink-0 flex-col border-r border-border">
+          <div className="flex items-center justify-between border-b border-border p-3">
+            <p className="text-sm font-medium">Tus conversaciones</p>
+            <Button
+              type="button"
+              size="icon-sm"
+              variant="ghost"
+              onClick={() => setHistoryOpen(false)}
+            >
+              <PanelLeftClose className="size-4" />
+              <span className="sr-only">Cerrar historial</span>
+            </Button>
+          </div>
+
+          <div className="p-2">
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              className="w-full justify-start rounded-xl"
+              onClick={startNewConversation}
+            >
+              <Plus className="size-4" />
+              Nueva conversación
+            </Button>
+          </div>
+
+          <ScrollArea className="flex-1">
+            <div className="flex flex-col gap-1 p-2">
+              {isLoadingConversations ? (
+                <div className="flex justify-center py-6">
+                  <Loader2 className="size-4 animate-spin text-muted-foreground" />
+                </div>
+              ) : conversations.length === 0 ? (
+                <p className="px-2 py-4 text-center text-xs text-muted-foreground">
+                  Todavía no tienes conversaciones en esta sala.
+                </p>
+              ) : (
+                conversations.map((conversation) => (
+                  <ConversationHistoryItem
+                    key={conversation.id}
+                    conversation={conversation}
+                    isActive={conversation.id === activeConversationId}
+                    onSelect={() => selectConversation(conversation.id)}
+                    onRename={(title) => handleRename(conversation.id, title)}
+                    onDelete={() => handleDelete(conversation.id)}
+                  />
+                ))
+              )}
             </div>
-          ) : (
-            messages.map((message) => (
-              <ChatBubble key={message.id} message={message} />
-            ))
-          )}
-
-          {isTyping ? <TypingIndicator /> : null}
-          <div ref={bottomRef} />
+          </ScrollArea>
         </div>
-      </ScrollArea>
+      ) : null}
 
-      {/* Input flotante estilo Gemini: píldora + sombra suave. */}
-      <div className="px-6 pb-6">
-        <div className="mx-auto flex max-w-2xl items-center gap-2 rounded-full border border-border bg-card px-3 py-2 shadow-lg shadow-black/20">
-          <Input
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                handleSend();
-              }
-            }}
-            placeholder="Pregúntale a XookHub sobre esta sala..."
-            className="flex-1 rounded-full border-none bg-transparent shadow-none focus-visible:ring-0"
-            disabled={isTyping}
-          />
-          <Button
-            type="button"
-            size="icon-sm"
-            className="rounded-full"
-            onClick={handleSend}
-            disabled={!draft.trim() || isTyping}
-          >
-            {isTyping ? <Loader2 className="animate-spin" /> : <Send />}
-            <span className="sr-only">Enviar</span>
-          </Button>
+      {/* Chat en sí */}
+      <div className="flex min-w-0 flex-1 flex-col">
+        <div className="flex items-center gap-2 border-b border-border px-4 py-2">
+          {!historyOpen ? (
+            <Button
+              type="button"
+              size="icon-sm"
+              variant="ghost"
+              onClick={() => setHistoryOpen(true)}
+            >
+              <PanelLeft className="size-4" />
+              <span className="sr-only">Ver historial</span>
+            </Button>
+          ) : null}
+          <p className="text-sm text-muted-foreground">
+            {activeConversationId
+              ? conversations.find((c) => c.id === activeConversationId)?.title ||
+                "Conversación sin título"
+              : "Conversación nueva"}
+          </p>
+        </div>
+
+        <ScrollArea className="flex-1 px-6 py-6">
+          <div className="mx-auto flex max-w-2xl flex-col gap-6">
+            {isLoadingMessages ? (
+              <div className="flex justify-center py-10">
+                <Loader2 className="size-5 animate-spin text-muted-foreground" />
+              </div>
+            ) : messages.length === 0 ? (
+              <div className="py-16 text-center">
+                <Bot className="mx-auto size-8 text-muted-foreground" strokeWidth={1.5} />
+                <p className="mt-3 text-sm text-muted-foreground">
+                  Pregúntale lo que quieras sobre los documentos de esta sala.
+                </p>
+              </div>
+            ) : (
+              messages.map((message) => (
+                <ChatBubble key={message.id} message={message} />
+              ))
+            )}
+
+            {isTyping &&
+            messages[messages.length - 1]?.role === "assistant" &&
+            messages[messages.length - 1]?.content === "" ? (
+              <TypingIndicator />
+            ) : null}
+            <div ref={bottomRef} />
+          </div>
+        </ScrollArea>
+
+        {/* Input flotante estilo Gemini: píldora + sombra suave. */}
+        <div className="px-6 pb-6">
+          <div className="mx-auto flex max-w-2xl items-center gap-2 rounded-full border border-border bg-card px-3 py-2 shadow-lg shadow-black/20">
+            <Input
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  handleSend();
+                }
+              }}
+              placeholder="Pregúntale a XookHub sobre esta sala..."
+              className="flex-1 rounded-full border-none bg-transparent shadow-none focus-visible:ring-0"
+              disabled={isTyping}
+            />
+            <Button
+              type="button"
+              size="icon-sm"
+              className="rounded-full"
+              onClick={handleSend}
+              disabled={!draft.trim() || isTyping}
+            >
+              {isTyping ? <Loader2 className="animate-spin" /> : <Send />}
+              <span className="sr-only">Enviar</span>
+            </Button>
+          </div>
         </div>
       </div>
     </div>
   );
 }
 
-function ChatBubble({ message }: { message: ChatMessage }) {
+function ConversationHistoryItem({
+  conversation,
+  isActive,
+  onSelect,
+  onRename,
+  onDelete,
+}: {
+  conversation: ConversationSummary;
+  isActive: boolean;
+  onSelect: () => void;
+  onRename: (title: string) => void;
+  onDelete: () => void;
+}) {
+  const [isEditing, setIsEditing] = useState(false);
+  const [draftTitle, setDraftTitle] = useState(conversation.title ?? "");
+
+  if (isEditing) {
+    return (
+      <div className="flex items-center gap-1 rounded-xl px-2 py-1.5">
+        <Input
+          autoFocus
+          value={draftTitle}
+          onChange={(e) => setDraftTitle(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              onRename(draftTitle);
+              setIsEditing(false);
+            }
+            if (e.key === "Escape") setIsEditing(false);
+          }}
+          className="h-7 rounded-lg text-xs"
+        />
+        <Button
+          type="button"
+          size="icon-sm"
+          variant="ghost"
+          onClick={() => {
+            onRename(draftTitle);
+            setIsEditing(false);
+          }}
+        >
+          <Check className="size-3.5" />
+          <span className="sr-only">Guardar nombre</span>
+        </Button>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className={cn(
+        "group flex items-center gap-1 rounded-xl px-2 py-1.5",
+        isActive ? "bg-secondary" : "hover:bg-muted"
+      )}
+    >
+      <button
+        type="button"
+        onClick={onSelect}
+        className="min-w-0 flex-1 truncate text-left text-xs"
+      >
+        {conversation.title || "Conversación sin título"}
+      </button>
+      <Button
+        type="button"
+        size="icon-sm"
+        variant="ghost"
+        className="size-6 shrink-0 opacity-0 group-hover:opacity-100"
+        onClick={() => {
+          setDraftTitle(conversation.title ?? "");
+          setIsEditing(true);
+        }}
+      >
+        <Pencil className="size-3" />
+        <span className="sr-only">Renombrar</span>
+      </Button>
+      <Button
+        type="button"
+        size="icon-sm"
+        variant="ghost"
+        className="size-6 shrink-0 opacity-0 group-hover:opacity-100"
+        onClick={onDelete}
+      >
+        <Trash2 className="size-3 text-destructive" />
+        <span className="sr-only">Eliminar</span>
+      </Button>
+    </div>
+  );
+}
+
+function ChatBubble({ message }: { message: ConversationMessage }) {
   const isUser = message.role === "user";
 
   return (
@@ -858,12 +1087,6 @@ function ChatBubble({ message }: { message: ChatMessage }) {
         {message.failed ? (
           <span className="px-2 text-xs text-destructive">No se pudo enviar</span>
         ) : null}
-
-        {message.source_reference ? (
-          <span className="px-2 text-xs text-muted-foreground">
-            Fuente: {message.source_reference}
-          </span>
-        ) : null}
       </div>
     </div>
   );
@@ -885,10 +1108,6 @@ function TypingIndicator() {
     </div>
   );
 }
-
-// --------------------------------------------------------------------------- //
-// CommunityWorkspace — chat grupal humano-a-humano vía Supabase Realtime
-// --------------------------------------------------------------------------- //
 
 interface GroupMessageItem {
   id: string;
@@ -914,7 +1133,7 @@ function CommunityWorkspace({ roomId }: { roomId: string }) {
   useEffect(() => {
     let cancelled = false;
 
-    apiFetch<GroupMessageItem[]>(`/api/v1/rooms/${roomId}/group-chat`)
+    apiFetch<GroupMessageItem[]>(`/api/v1/rooms/${roomId}/group-chat?limit=50`)
       .then((data) => {
         if (!cancelled) setMessages(data);
       })
@@ -929,11 +1148,6 @@ function CommunityWorkspace({ roomId }: { roomId: string }) {
         if (!cancelled) setIsLoading(false);
       });
 
-    // Broadcast, NO postgres_changes: group_messages vive en nuestro
-    // Postgres, no en el de Supabase, así que postgres_changes no puede
-    // "ver" sus inserts — ver la nota en RoomService.broadcast_group_message
-    // del backend. El backend publica en este mismo canal justo después
-    // de confirmar el guardado (commit) del mensaje.
     const supabase = createClient();
     const channel = supabase
       .channel(`room:${roomId}:community`)
@@ -1060,10 +1274,6 @@ function CommunityWorkspace({ roomId }: { roomId: string }) {
   );
 }
 
-// --------------------------------------------------------------------------- //
-// ExamsWorkspace — generación por Celery + interfaz estilo Typeform
-// --------------------------------------------------------------------------- //
-
 interface ExamQuestionItem {
   id: string;
   position: number;
@@ -1077,6 +1287,25 @@ interface ExamDetailData {
   title: string | null;
   questions: ExamQuestionItem[];
 }
+
+interface ExamListItem {
+  id: string;
+  room_id: string;
+  document_id: string | null;
+  title: string | null;
+  status: "PENDING" | "READY" | "FAILED";
+  config: { requested_questions?: number } | null;
+  created_at: string;
+}
+
+const EXAM_STATUS_UI: Record<
+  ExamListItem["status"],
+  { label: string; variant: "default" | "secondary" | "destructive" }
+> = {
+  READY: { label: "Listo", variant: "default" },
+  PENDING: { label: "Generando...", variant: "secondary" },
+  FAILED: { label: "Falló", variant: "destructive" },
+};
 
 interface GradedAnswer {
   question_id: string;
@@ -1097,7 +1326,16 @@ interface AttemptResultData {
 }
 
 function ExamsWorkspace({ roomId }: { roomId: string }) {
+  // Historial de exámenes de la sala (GET /rooms/{id}/exams) — vista de
+  // lista previa a entrar al detalle, misma forma que los mazos de flashcards.
+  const [exams, setExams] = useState<ExamListItem[]>([]);
+  const [isLoadingExams, setIsLoadingExams] = useState(true);
+  const [examsError, setExamsError] = useState<string | null>(null);
+
+  const [selectedExamId, setSelectedExamId] = useState<string | null>(null);
   const [exam, setExam] = useState<ExamDetailData | null>(null);
+  const [isLoadingExam, setIsLoadingExam] = useState(false);
+
   const [isGenerating, setIsGenerating] = useState(false);
   const [generateError, setGenerateError] = useState<string | null>(null);
   const [answers, setAnswers] = useState<Record<string, number>>({});
@@ -1106,22 +1344,73 @@ function ExamsWorkspace({ roomId }: { roomId: string }) {
   const [isEvaluating, setIsEvaluating] = useState(false);
   const [evaluateError, setEvaluateError] = useState<string | null>(null);
 
-  // Mientras el examen está PENDING (generándose vía Celery), sondea cada
-  // 3s — mismo patrón que la ingesta de documentos, sin necesitar
-  // WebSockets solo para esto.
+  const loadExams = useCallback(async () => {
+    setIsLoadingExams(true);
+    setExamsError(null);
+    try {
+      const data = await apiFetch<ExamListItem[]>(`/api/v1/rooms/${roomId}/exams`);
+      setExams(data);
+    } catch (err) {
+      setExamsError(
+        err instanceof Error ? err.message : "No se pudieron cargar los exámenes."
+      );
+    } finally {
+      setIsLoadingExams(false);
+    }
+  }, [roomId]);
+
+  useEffect(() => {
+    loadExams();
+  }, [loadExams]);
+
+  // Carga el detalle (con preguntas) del examen seleccionado en la lista.
+  useEffect(() => {
+    if (!selectedExamId) {
+      setExam(null);
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      setIsLoadingExam(true);
+      try {
+        const data = await apiFetch<ExamDetailData>(`/api/v1/exams/${selectedExamId}`);
+        if (!cancelled) setExam(data);
+      } catch {
+        if (!cancelled) setExam(null);
+      } finally {
+        if (!cancelled) setIsLoadingExam(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedExamId]);
+
   useEffect(() => {
     if (!exam || exam.status !== "PENDING") return;
     const interval = setInterval(async () => {
       try {
         const updated = await apiFetch<ExamDetailData>(`/api/v1/exams/${exam.id}`);
         setExam(updated);
+        if (updated.status !== "PENDING") {
+          loadExams();
+        }
       } catch {
-        // Un fallo de sondeo puntual no es fatal — se reintenta en el
-        // próximo tick.
+
       }
     }, 3000);
     return () => clearInterval(interval);
-  }, [exam]);
+  }, [exam, loadExams]);
+
+  function backToList() {
+    setSelectedExamId(null);
+    setExam(null);
+    setResult(null);
+    setAnswers({});
+    setQuestionIndex(0);
+    setEvaluateError(null);
+    loadExams();
+  }
 
   async function handleGenerate() {
     setGenerateError(null);
@@ -1139,6 +1428,8 @@ function ExamsWorkspace({ roomId }: { roomId: string }) {
         }
       );
       setExam(created);
+      setSelectedExamId(created.id);
+      loadExams();
     } catch (err) {
       setGenerateError(
         err instanceof Error ? err.message : "No se pudo generar el examen."
@@ -1157,9 +1448,7 @@ function ExamsWorkspace({ roomId }: { roomId: string }) {
         `/api/v1/exams/${exam.id}/attempts`,
         { method: "POST" }
       );
-      // Una llamada por pregunta respondida — el backend ya soporta esto
-      // (permite retomar/corregir antes de enviar), así que se reutiliza
-      // tal cual en vez de inventar un endpoint de envío masivo.
+
       await Promise.all(
         Object.entries(answers).map(([questionId, selectedIndex]) =>
           apiFetch(`/api/v1/attempts/${attempt.id}/answers`, {
@@ -1186,41 +1475,120 @@ function ExamsWorkspace({ roomId }: { roomId: string }) {
     }
   }
 
-  // --- Estado 1: sin examen todavía ---
-  if (!exam) {
+  if (!selectedExamId) {
     return (
-      <div className="flex h-full flex-col items-center justify-center gap-4 px-6 text-center">
-        <div className="flex size-16 items-center justify-center rounded-full bg-primary/10">
-          <GraduationCap className="size-8 text-primary" strokeWidth={1.5} />
+      <div className="mx-auto flex h-full max-w-3xl flex-col gap-6 overflow-y-auto px-6 py-10">
+        <div className="flex items-center justify-between gap-3">
+          <div>
+            <h2 className="text-lg font-semibold tracking-tight">Exámenes</h2>
+            <p className="text-sm text-muted-foreground">
+              Generados a partir de los documentos indexados en esta sala.
+            </p>
+          </div>
+          <Button
+            size="sm"
+            className="shrink-0 rounded-full"
+            onClick={handleGenerate}
+            disabled={isGenerating}
+          >
+            {isGenerating ? <Loader2 className="animate-spin" /> : <GraduationCap />}
+            {isGenerating ? "Generando..." : "Generar examen"}
+          </Button>
         </div>
-        <div className="space-y-1">
-          <p className="text-base font-medium">Todavía no hay un examen</p>
-          <p className="max-w-xs text-sm text-muted-foreground">
-            Se genera a partir de todos los documentos indexados en esta sala.
-          </p>
-        </div>
-        <Button
-          size="lg"
-          className="rounded-full"
-          onClick={handleGenerate}
-          disabled={isGenerating}
-        >
-          {isGenerating ? <Loader2 className="animate-spin" /> : <GraduationCap />}
-          {isGenerating ? "Solicitando..." : "Generar Examen con IA"}
-        </Button>
+
         {generateError ? (
-          <p role="alert" className="max-w-xs text-xs text-destructive">
+          <p role="alert" className="text-xs text-destructive">
             {generateError}
           </p>
         ) : null}
+
+        {isLoadingExams ? (
+          <div className="flex justify-center py-10">
+            <Loader2 className="size-6 animate-spin text-muted-foreground" />
+          </div>
+        ) : examsError ? (
+          <p className="text-sm text-destructive">{examsError}</p>
+        ) : exams.length === 0 ? (
+          <div className="flex flex-1 flex-col items-center justify-center gap-4 py-16 text-center">
+            <div className="flex size-16 items-center justify-center rounded-full bg-primary/10">
+              <GraduationCap className="size-8 text-primary" strokeWidth={1.5} />
+            </div>
+            <div className="space-y-1">
+              <p className="text-base font-medium">Todavía no hay exámenes</p>
+              <p className="max-w-xs text-sm text-muted-foreground">
+                Se generan a partir de todos los documentos indexados en esta sala.
+              </p>
+            </div>
+          </div>
+        ) : (
+          <ul className="flex flex-col gap-2">
+            {exams.map((item) => (
+              <li key={item.id}>
+                <Card
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => setSelectedExamId(item.id)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      setSelectedExamId(item.id);
+                    }
+                  }}
+                  className="cursor-pointer rounded-2xl p-4 transition-colors hover:border-primary/40"
+                >
+                  <CardContent className="flex items-center justify-between gap-3 p-0">
+                    <div className="flex min-w-0 items-center gap-3">
+                      <div className="flex size-9 shrink-0 items-center justify-center rounded-full bg-primary/10">
+                        <GraduationCap className="size-4 text-primary" />
+                      </div>
+                      <div className="min-w-0">
+                        <p className="truncate text-sm font-medium">
+                          {item.title || "Examen sin título"}
+                        </p>
+                        <p className="text-xs text-muted-foreground">
+                          {new Date(item.created_at).toLocaleString()}
+                        </p>
+                      </div>
+                    </div>
+                    <Badge
+                      variant={EXAM_STATUS_UI[item.status].variant}
+                      className="shrink-0"
+                    >
+                      {EXAM_STATUS_UI[item.status].label}
+                    </Badge>
+                  </CardContent>
+                </Card>
+              </li>
+            ))}
+          </ul>
+        )}
       </div>
     );
   }
 
-  // --- Estado 2: generándose en Celery ---
+  const backButton = (
+    <button
+      type="button"
+      onClick={backToList}
+      className="text-xs text-muted-foreground hover:text-foreground"
+    >
+      ← Volver a exámenes
+    </button>
+  );
+
+  if (isLoadingExam || !exam) {
+    return (
+      <div className="flex h-full flex-col items-center justify-center gap-4 px-6 text-center">
+        {backButton}
+        <Loader2 className="size-6 animate-spin text-muted-foreground" />
+      </div>
+    );
+  }
+
   if (exam.status === "PENDING") {
     return (
       <div className="flex h-full flex-col items-center justify-center gap-4 px-6 text-center">
+        {backButton}
         <Loader2 className="size-8 animate-spin text-muted-foreground" />
         <p className="text-sm text-muted-foreground">
           Analizando los documentos de la sala y generando preguntas...
@@ -1229,10 +1597,10 @@ function ExamsWorkspace({ roomId }: { roomId: string }) {
     );
   }
 
-  // --- Estado 3: la generación falló ---
   if (exam.status === "FAILED") {
     return (
       <div className="flex h-full flex-col items-center justify-center gap-4 px-6 text-center">
+        {backButton}
         <p className="text-sm text-destructive">
           No se pudo generar el examen. Intenta de nuevo.
         </p>
@@ -1248,10 +1616,10 @@ function ExamsWorkspace({ roomId }: { roomId: string }) {
     );
   }
 
-  // --- Estado 4: evaluado — muestra el desglose ---
   if (result) {
     return (
       <div className="mx-auto flex max-w-2xl flex-col gap-6 px-6 py-10">
+        {backButton}
         <Card className="rounded-3xl">
           <CardContent className="flex flex-col items-center gap-2 py-8 text-center">
             <p className="text-4xl font-semibold">{result.score.toFixed(0)}%</p>
@@ -1304,7 +1672,6 @@ function ExamsWorkspace({ roomId }: { roomId: string }) {
     );
   }
 
-  // --- Estado 5: tomando el examen, una pregunta a la vez (Typeform) ---
   const question = exam.questions[questionIndex];
   const totalQuestions = exam.questions.length;
   const answeredCount = Object.keys(answers).length;
@@ -1312,6 +1679,7 @@ function ExamsWorkspace({ roomId }: { roomId: string }) {
 
   return (
     <div className="mx-auto flex h-full max-w-xl flex-col justify-center gap-8 px-6 py-10">
+      {backButton}
       <div className="flex items-center gap-2">
         <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-muted">
           <div
@@ -1390,13 +1758,18 @@ function ExamsWorkspace({ roomId }: { roomId: string }) {
   );
 }
 
-// --------------------------------------------------------------------------- //
-// FlashcardWorkspace — motor de repaso SM-2
-// --------------------------------------------------------------------------- //
-
-/** Mapeo de los 3 botones a la escala SM-2 (0–5) del backend ({ "grade" }):
- *  Difícil=2 (fallo → el intervalo se reinicia), Bien=4, Fácil=5. */
 const GRADE_BY_LABEL = { Difícil: 2, Bien: 4, Fácil: 5 } as const;
+
+interface RoomFlashcard {
+  id: string;
+  document_id: string;
+  room_id: string;
+  front: string;
+  back: string;
+  source_reference: string | null;
+  deck_name: string | null;
+  created_at: string;
+}
 
 function FlashcardWorkspace({
   roomId,
@@ -1417,47 +1790,70 @@ function FlashcardWorkspace({
   const [isGenerating, setIsGenerating] = useState(false);
   const [generateError, setGenerateError] = useState<string | null>(null);
 
-  // null = mostrando la cuadrícula de Mazos; un string = estudiando ese
-  // mazo en modo SM-2.
   const [selectedDeck, setSelectedDeck] = useState<string | null>(null);
   const [decks, setDecks] = useState<RoomDeck[]>([]);
   const [isLoadingDecks, setIsLoadingDecks] = useState(true);
   const [decksError, setDecksError] = useState<string | null>(null);
 
-  useEffect(() => {
-    let cancelled = false;
+  // Tarjetas del mazo abierto — TODAS las del mazo (vía /rooms/{id}/flashcards),
+  // no solo las vencidas de /flashcards/due, que excluye las recién generadas
+  // (nunca repasadas) hasta que el usuario las repase por primera vez.
+  const [deckCards, setDeckCards] = useState<RoomFlashcard[]>([]);
+  const [isLoadingDeckCards, setIsLoadingDeckCards] = useState(false);
+  const [deckCardsError, setDeckCardsError] = useState<string | null>(null);
 
-    async function loadDecks() {
-      setIsLoadingDecks(true);
+  const loadDecks = useCallback(async () => {
+    setIsLoadingDecks(true);
+    setDecksError(null);
+    try {
+      const data = await apiFetch<RoomDeck[]>(
+        `/api/v1/rooms/${roomId}/flashcards/decks`
+      );
+      setDecks(data);
+    } catch (err) {
+      setDecksError(
+        err instanceof Error ? err.message : "No se pudieron cargar los mazos."
+      );
+    } finally {
+      setIsLoadingDecks(false);
+    }
+  }, [roomId]);
+
+  useEffect(() => {
+    loadDecks();
+  }, [loadDecks]);
+
+  useEffect(() => {
+    if (selectedDeck === null) {
+      setDeckCards([]);
+      return;
+    }
+
+    let cancelled = false;
+    (async () => {
+      setIsLoadingDeckCards(true);
+      setDeckCardsError(null);
       try {
-        const data = await apiFetch<RoomDeck[]>(
-          `/api/v1/rooms/${roomId}/flashcards/decks`
+        const data = await apiFetch<RoomFlashcard[]>(
+          `/api/v1/rooms/${roomId}/flashcards?deck_name=${encodeURIComponent(selectedDeck)}`
         );
-        if (!cancelled) setDecks(data);
+        if (!cancelled) setDeckCards(data);
       } catch (err) {
         if (!cancelled) {
-          setDecksError(
-            err instanceof Error ? err.message : "No se pudieron cargar los mazos."
+          setDeckCardsError(
+            err instanceof Error ? err.message : "No se pudieron cargar las tarjetas."
           );
         }
       } finally {
-        if (!cancelled) setIsLoadingDecks(false);
+        if (!cancelled) setIsLoadingDeckCards(false);
       }
-    }
-
-    loadDecks();
+    })();
     return () => {
       cancelled = true;
     };
-  }, [roomId, flashcards.length]);
+  }, [roomId, selectedDeck]);
 
-  // El estudio SM-2 solo ve las tarjetas del mazo elegido — mismo patrón
-  // que ya filtra `flashcards` (fetch global) por room_id en el padre.
-  const deckFlashcards = selectedDeck
-    ? flashcards.filter((c) => (c.deck_name || "Sin nombre") === selectedDeck)
-    : flashcards;
-
-  const current = deckFlashcards[0];
+  const current = deckCards[0];
   const readyDocuments = documents.filter((d) => d.status === "INDEXED");
 
   async function handleGenerate() {
@@ -1473,12 +1869,7 @@ function FlashcardWorkspace({
 
     setIsGenerating(true);
     try {
-      // No existe un endpoint "generar para toda la sala" — el real es por
-      // documento (POST /documents/{id}/flashcards/generate, ver
-      // GenerationService.generate_flashcards en el backend). Una sala
-      // puede tener varios documentos, así que se dispara para cada uno
-      // listo; Promise.allSettled evita que un documento fallido bloquee
-      // a los demás.
+
       const results = await Promise.allSettled(
         readyDocuments.map((doc) =>
           apiFetch(`/api/v1/documents/${doc.id}/flashcards/generate`, {
@@ -1497,10 +1888,7 @@ function FlashcardWorkspace({
           : new Error("No se pudieron generar las flashcards.");
       }
 
-      // Repuebla el estado local desde /flashcards/due (mismo fetch que la
-      // carga inicial de la sala) para que la primera tarjeta nueva
-      // aparezca sin recargar la página.
-      await onFlashcardsGenerated();
+      await Promise.all([onFlashcardsGenerated(), loadDecks()]);
     } catch (err) {
       setGenerateError(
         err instanceof Error ? err.message : "No se pudieron generar las flashcards."
@@ -1515,15 +1903,13 @@ function FlashcardWorkspace({
     setReviewError(null);
     setIsSubmitting(true);
     try {
-      // Contrato real: { "grade": 0–5 } (FlashcardReviewRequest) — la spec
-      // decía { "quality" }, pero el backend valida `grade`.
       await apiFetch(`/api/v1/flashcards/${current.id}/review`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ grade: GRADE_BY_LABEL[label] }),
       });
-      // Solo se retira la tarjeta cuando el backend confirmó la review —
-      // así una review fallida no "pierde" la tarjeta de la sesión.
+
+      setDeckCards((prev) => prev.filter((c) => c.id !== current.id));
       setFlashcards((prev) => prev.filter((c) => c.id !== current.id));
       setIsFlipped(false);
     } catch (err) {
@@ -1535,8 +1921,15 @@ function FlashcardWorkspace({
     }
   }
 
-  // Sin ninguna tarjeta en toda la sala — ofrece generar (estado original).
-  if (flashcards.length === 0) {
+  if (isLoadingDecks) {
+    return (
+      <div className="flex h-full items-center justify-center">
+        <Loader2 className="size-6 animate-spin text-muted-foreground" />
+      </div>
+    );
+  }
+
+  if (decks.length === 0) {
     return (
       <div className="flex h-full flex-col items-center justify-center gap-4 px-6 text-center">
         <div className="flex size-16 items-center justify-center rounded-full bg-primary/10">
@@ -1570,7 +1963,6 @@ function FlashcardWorkspace({
     );
   }
 
-  // Cuadrícula de "Mazos" — la vista por defecto antes de estudiar uno.
   if (selectedDeck === null) {
     return (
       <div className="mx-auto flex max-w-3xl flex-col gap-6 px-6 py-10">
@@ -1593,11 +1985,7 @@ function FlashcardWorkspace({
           </Button>
         </div>
 
-        {isLoadingDecks ? (
-          <div className="flex justify-center py-10">
-            <Loader2 className="size-5 animate-spin text-muted-foreground" />
-          </div>
-        ) : decksError ? (
+        {decksError ? (
           <p className="text-sm text-destructive">{decksError}</p>
         ) : (
           <div className="grid grid-cols-2 gap-4 sm:grid-cols-3">
@@ -1656,14 +2044,31 @@ function FlashcardWorkspace({
     </button>
   );
 
-  // Dentro de un mazo, pero sin tarjetas pendientes en este momento.
+  if (isLoadingDeckCards) {
+    return (
+      <div className="flex h-full flex-col items-center justify-center gap-4 px-6 text-center">
+        {backToDecks}
+        <Loader2 className="size-6 animate-spin text-muted-foreground" />
+      </div>
+    );
+  }
+
+  if (deckCardsError) {
+    return (
+      <div className="flex h-full flex-col items-center justify-center gap-4 px-6 text-center">
+        {backToDecks}
+        <p className="text-sm text-destructive">{deckCardsError}</p>
+      </div>
+    );
+  }
+
   if (!current) {
     return (
       <div className="flex h-full flex-col items-center justify-center gap-4 px-6 text-center">
         {backToDecks}
         <Brain className="size-8 text-muted-foreground" strokeWidth={1.5} />
         <p className="text-sm text-muted-foreground">
-          No tienes tarjetas pendientes en &quot;{selectedDeck}&quot; por ahora.
+          Repasaste todas las tarjetas de &quot;{selectedDeck}&quot; por ahora.
         </p>
       </div>
     );
@@ -1729,7 +2134,7 @@ function FlashcardWorkspace({
       ) : (
         <p className="text-xs text-muted-foreground">
           Haz clic en la tarjeta para ver la respuesta ·{" "}
-          {deckFlashcards.length} pendiente{deckFlashcards.length === 1 ? "" : "s"}
+          {deckCards.length} tarjeta{deckCards.length === 1 ? "" : "s"} por repasar
         </p>
       )}
     </div>
